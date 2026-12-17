@@ -33,15 +33,5 @@ impl ByteTransfer for Encoded<'_> {
 
 /// Check capacity before modifying the destination, including for borrowed records.
 pub(crate) fn write(out: &mut [u8], parts: &[&[u8]]) -> Result<usize, crate::KwpNrc> {
-    let len = parts
-        .iter()
-        .try_fold(0usize, |n, p| n.checked_add(p.len()))
-        .filter(|&n| n <= out.len())
-        .ok_or(crate::KwpNrc::RESPONSE_TOO_LONG)?;
-    let mut pos = 0;
-    for part in parts {
-        out[pos..pos + part.len()].copy_from_slice(part);
-        pos += part.len();
-    }
-    Ok(len)
+    commkit_diag::write_parts(out, parts).ok_or(crate::KwpNrc::RESPONSE_TOO_LONG)
 }

@@ -3,7 +3,7 @@ use crate::message::{ResponseEnvelope, classify_response};
 use crate::services::{x3E_TesterPresent, x3E_TesterPresentRequest};
 use crate::{KwpNrc, KwpService, KwpServiceRequest};
 use commkit::{Duration, Instant};
-use commkit_diag::Deadline;
+use commkit_diag::{Deadline, Phase, Transaction};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct KwpClientConfig {
@@ -38,18 +38,9 @@ pub enum KwpClientEvent<'a> {
     InvalidResponse { request_sid: u8 },
     Timeout { request_sid: u8 },
 }
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct OutstandingRequest {
-    request_sid: u8,
-    deadline: Deadline<Instant>,
-    awaiting_tx: bool,
-    suppressed: bool,
-    manufacturer: Option<u8>,
-    response_pending: bool,
-}
 pub struct KwpClient {
     pub config: KwpClientConfig,
-    outstanding: Option<OutstandingRequest>,
+    pub(crate) outstanding: Option<Transaction<Option<u8>>>,
     keep_alive: bool,
     p3_deadline: Option<Deadline<Instant>>,
 }
@@ -113,17 +104,17 @@ impl KwpClient {
         manufacturer: Option<u8>,
     ) {
         self.p3_deadline = None;
-        self.outstanding = Some(OutstandingRequest {
-            request_sid: sid,
-            deadline: Deadline::after(now, self.config.tx_timeout),
-            awaiting_tx: true,
-            suppressed,
+        self.outstanding = Some(Transaction::new(
+            sid,
             manufacturer,
-            response_pending: false,
-        });
+            suppressed,
+            now,
+            self.config.tx_timeout,
+        ));
     }
-    pub(crate) fn awaiting_tx(&self) -> bool {
-        self.outstanding.is_some_and(|r| r.awaiting_tx)
+    fn awaiting_tx(&self) -> bool {
+        self.outstanding
+            .is_some_and(|r| r.phase() == Phase::Transmitting)
     }
     /// Returns a terminal timeout if the completion arrived after the TX deadline.
     pub fn request_tx_done(&mut self, at: Instant) -> Option<KwpClientEvent<'static>> {
@@ -134,28 +125,25 @@ impl KwpClient {
             return Some(event);
         }
         if let Some(request) = self.outstanding.as_mut() {
-            request.awaiting_tx = false;
-            request.deadline = Deadline::after(at, self.config.p2_client);
+            request.transmitted(at, self.config.p2_client);
         }
         None
     }
-    pub(crate) fn timeout_event(&mut self, now: Instant) -> Option<KwpClientEvent<'static>> {
+    fn timeout_event(&mut self, now: Instant) -> Option<KwpClientEvent<'static>> {
         let request = self.outstanding?;
-        if !request.deadline.elapsed(now) {
+        if !request.expired(now) {
             return None;
         }
         self.conclude(now);
-        Some(
-            if !request.awaiting_tx && request.suppressed && !request.response_pending {
-                KwpClientEvent::NoResponseExpected {
-                    request_sid: request.request_sid,
-                }
-            } else {
-                KwpClientEvent::Timeout {
-                    request_sid: request.request_sid,
-                }
-            },
-        )
+        Some(if request.no_response_expected() {
+            KwpClientEvent::NoResponseExpected {
+                request_sid: request.request_sid,
+            }
+        } else {
+            KwpClientEvent::Timeout {
+                request_sid: request.request_sid,
+            }
+        })
     }
     pub fn handle_response<'a>(&mut self, now: Instant, response: &'a [u8]) -> KwpClientEvent<'a> {
         if let Some(event) = self.timeout_event(now) {
@@ -164,13 +152,13 @@ impl KwpClient {
         let Some(request) = self.outstanding else {
             return KwpClientEvent::Ignored;
         };
-        if request.awaiting_tx {
+        if request.phase() == Phase::Transmitting {
             return KwpClientEvent::Ignored;
         }
         self.handle_envelope(
             now,
             request.request_sid,
-            classify_response(request.request_sid, request.manufacturer, response),
+            classify_response(request.request_sid, request.route, response),
         )
     }
     pub(crate) fn handle_envelope<'a>(
@@ -182,8 +170,7 @@ impl KwpClient {
         match envelope {
             ResponseEnvelope::Negative(nrc) if nrc.is_response_pending() => {
                 if let Some(request) = self.outstanding.as_mut() {
-                    request.response_pending = true;
-                    request.deadline = Deadline::after(now, self.config.p2_star_client);
+                    request.pending(now, self.config.p2_star_client);
                 }
                 KwpClientEvent::ResponsePending { request_sid: sid }
             }

@@ -21,6 +21,7 @@ pub use exchange::{
     KwpExchange, KwpExchangeEvent, KwpKeepAlive, KwpOutcome, KwpResponse, KwpStartError,
 };
 pub use message::KwpMessage;
+pub use message::{ResponseEnvelope, classify_response};
 pub use nrc::KwpNrc;
 pub use server::{
     DispatchResult, HandlerResult, KwpRequestContext, KwpRequestHandler, KwpSendFn, KwpServer,

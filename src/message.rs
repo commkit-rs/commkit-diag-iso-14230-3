@@ -1,44 +1,16 @@
 use commkit::{Message, MessageBuffer};
 
 use crate::nrc::KwpNrc;
-use crate::positive_response_sid;
 use crate::services::x7F_NegativeResponse;
 
-pub(crate) enum ResponseEnvelope<'a> {
-    Positive(&'a [u8]),
-    Negative(KwpNrc),
-    Unmatched,
-    Malformed,
-}
+pub type ResponseEnvelope<'a> = commkit_diag::ResponseEnvelope<'a, KwpNrc>;
 
-pub(crate) fn classify_response(
-    sid: u8,
-    manufacturer: Option<u8>,
-    pdu: &[u8],
-) -> ResponseEnvelope<'_> {
-    if pdu.starts_with(&[x7F_NegativeResponse::SID, sid]) {
-        return match x7F_NegativeResponse::try_from(&pdu[1..]) {
-            Ok(negative) if negative.manufacturer_service_id != manufacturer => {
-                ResponseEnvelope::Unmatched
-            }
-            Ok(negative) => ResponseEnvelope::Negative(negative.nrc),
-            Err(_) => ResponseEnvelope::Malformed,
-        };
-    }
-    if let Some((&response_sid, payload)) = pdu.split_first()
-        && response_sid != x7F_NegativeResponse::SID
-        && response_sid == positive_response_sid(sid)
-    {
-        if let Some(expected) = manufacturer {
-            match payload.first() {
-                None => return ResponseEnvelope::Malformed,
-                Some(id) if *id != expected => return ResponseEnvelope::Unmatched,
-                _ => {}
-            }
-        }
-        return ResponseEnvelope::Positive(payload);
-    }
-    ResponseEnvelope::Unmatched
+/// Classify a reply before checking service-specific positive-response echoes.
+pub fn classify_response(sid: u8, manufacturer: Option<u8>, pdu: &[u8]) -> ResponseEnvelope<'_> {
+    commkit_diag::classify_response(sid, manufacturer, pdu, |payload| {
+        let n = x7F_NegativeResponse::try_from(payload).ok()?;
+        Some((n.manufacturer_service_id, n.nrc))
+    })
 }
 
 pub struct KwpMessage<M: Message> {
@@ -59,16 +31,7 @@ impl<M: Message> KwpMessage<M> {
     where
         M: MessageBuffer,
     {
-        let len = payload
-            .len()
-            .checked_add(1)
-            .ok_or(KwpNrc::RESPONSE_TOO_LONG)?;
-        if inner.capacity() < len {
-            return Err(KwpNrc::RESPONSE_TOO_LONG);
-        }
-        inner.storage_mut()[0] = sid;
-        inner.storage_mut()[1..len].copy_from_slice(payload);
-        inner.set_len(len).map_err(|_| KwpNrc::RESPONSE_TOO_LONG)?;
+        commkit_diag::write_message(&mut inner, sid, payload).ok_or(KwpNrc::RESPONSE_TOO_LONG)?;
         Ok(Self { inner })
     }
 
